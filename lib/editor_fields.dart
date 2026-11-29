@@ -23,11 +23,14 @@ class PrintValueField extends StatefulWidget {
     required this.fitError,
     required this.onChanged,
     this.max,
+    this.enabled = true,
+    this.showRange = true,
     super.key,
   });
   final String label, unit, fitError;
   final double value, min;
   final double? max;
+  final bool enabled, showRange;
   final bool Function(double) onChanged;
 
   @override
@@ -72,11 +75,17 @@ class _PrintValueFieldState extends State<PrintValueField> {
       padding: const EdgeInsets.only(bottom: 12),
       child: TextField(
         controller: input,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        enabled: widget.enabled,
+        keyboardType: TextInputType.numberWithOptions(
+          decimal: true,
+          signed: widget.min < 0,
+        ),
         decoration: InputDecoration(
           labelText: widget.label,
           suffixText: widget.unit,
-          helperText: range == null ? null : '$range ${widget.unit}，可输入小数',
+          helperText: range == null || !widget.showRange
+              ? null
+              : '$range ${widget.unit}，可输入小数',
           errorText: error,
           errorMaxLines: 2,
         ),

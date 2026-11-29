@@ -18,10 +18,11 @@ class PosterDocument {
     required this.accent,
     required this.overlay,
     this.pageMargins,
+    Map<PosterElement, Offset> elementOffsets = const {},
     this.backgroundImage,
     this.backgroundOffset = Offset.zero,
     this.backgroundScale = 1,
-    this.stickers = const [],
+    List<PosterSticker> stickers = const [],
     this.showPageNumbers = true,
     this.useAlbumCover = false,
     this.fontFamily = defaultFontFamily,
@@ -38,15 +39,32 @@ class PosterDocument {
        artist = track.artist,
        album = track.album,
        coverUrl = track.coverUrl,
+       elementOffsets = Map.unmodifiable(elementOffsets),
+       stickers = List.unmodifiable(
+         stickers.map(
+           (sticker) => PosterSticker(
+             bytes: sticker.bytes,
+             position: sticker.position,
+             size: sticker.size,
+             scale: sticker.scale,
+             rotation: sticker.rotation,
+           ),
+         ),
+       ),
        size = paperSize(dimensions) {
     final defaults = defaultPageMargins(size, layout);
     resolvedPageMargins = pageMargins ?? defaults;
     final margins = resolvedPageMargins;
     _hasCustomPageMargins = margins != defaults;
+    _hasCustomVerticalMargins =
+        margins.top != defaults.top || margins.bottom != defaults.bottom;
     if (!margins.isNonNegative ||
         !margins.horizontal.isFinite ||
         !margins.vertical.isFinite) {
       throw ArgumentError.value(margins, 'pageMargins', '页边距必须为非负有限值');
+    }
+    if (elementOffsets.values.any((offset) => !offset.isFinite)) {
+      throw ArgumentError.value(elementOffsets, 'elementOffsets', '位置必须为有限值');
     }
     textWidth = size.width - margins.horizontal;
     final source = track.lyrics.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
@@ -59,7 +77,7 @@ class PosterDocument {
       36.0,
       hasTranslation ? math.max(lyricSize, translationSize) : lyricSize,
     );
-    if (_hasCustomPageMargins && textWidth < minWidth) {
+    if ((_hasCustomPageMargins || _manualLyrics) && lyricWidth < minWidth) {
       throw StateError('左右页边距过大，当前页面放不下歌词。');
     }
     titleStyle = TextStyle(
@@ -114,13 +132,9 @@ class PosterDocument {
     artistHeight = measure(artist, artistStyle, textWidth).clamp(20.8, 41.6);
     lyricTop = artistTop + artistHeight + 28;
     _footerBottom = math.max(0, 36 + margins.bottom - defaults.bottom);
-    // Keep room for page numbering and the watermark even when hidden so that
-    // toggling them does not repaginate the text or invalidate a margin.
-    _lyricBottom = _hasCustomPageMargins
-        ? math.max(margins.bottom, _footerBottom + _maxFooterHeight + 8)
-        : margins.bottom;
     lyricHeight = lyricHeightForPage(0);
-    if (lyricHeight < lyricSize * 1.55) {
+    if (lyricHeight < lyricSize * 1.55 ||
+        lyricHeightForPage(1) < lyricSize * 1.55) {
       throw StateError('标题和歌手信息过长，请缩短标题或减小标题字号。');
     }
     if (hasTranslation) {
@@ -146,7 +160,7 @@ class PosterDocument {
       pages = paginate(
         lyrics.isEmpty ? '把喜欢的句子\n留在这一页' : lyrics,
         style: lyricStyle,
-        width: textWidth,
+        width: lyricWidth,
         firstPageHeight: lyricHeight,
         height: lyricHeightForPage(1),
         maxLines: maxLinesPerPage,
@@ -161,9 +175,13 @@ class PosterDocument {
 
   /// The four user-selected margins in points. Null uses the paper defaults.
   final EdgeInsets? pageMargins;
+
+  /// Offsets in paper points from each element's baseline layout position.
+  /// An explicit zero marks a manual position as well.
+  final Map<PosterElement, Offset> elementOffsets;
   late final EdgeInsets resolvedPageMargins;
   late final bool _hasCustomPageMargins;
-  static const _maxFooterHeight = 24.0;
+  late final bool _hasCustomVerticalMargins;
   final Uint8List? backgroundImage;
   final Offset backgroundOffset;
   final double backgroundScale;
@@ -197,15 +215,22 @@ class PosterDocument {
 
   double get continuationTop => resolvedPageMargins.top;
   double get horizontalMargin => resolvedPageMargins.left;
-  double lyricTopForPage(int page) => page == 0 ? lyricTop : continuationTop;
+  bool get _manualLyrics => elementOffsets.containsKey(PosterElement.lyrics);
+  Offset get _lyricOffset =>
+      elementOffsets[PosterElement.lyrics] ?? Offset.zero;
+  double get lyricLeft => math.max(0, horizontalMargin + _lyricOffset.dx);
+  double get lyricWidth => math.min(textWidth, size.width - lyricLeft);
+  double _baselineLyricTop(int page) => page == 0 ? lyricTop : continuationTop;
+  double lyricTopForPage(int page) =>
+      math.max(0, _baselineLyricTop(page) + _lyricOffset.dy);
   double lyricHeightForPage(int page) =>
-      size.height - lyricTopForPage(page) - _lyricBottom;
+      size.height - lyricTopForPage(page) - resolvedPageMargins.bottom;
   late final String lyrics;
   late final List<String> pages;
   late final bool hasTranslation;
   List<List<_LyricRun>>? _bilingualPages;
   late final double textWidth;
-  late final double _watermarkTop, _footerBottom, _lyricBottom;
+  late final double _watermarkTop, _footerBottom;
   late final double titleTop, titleHeight, artistTop, artistHeight;
   late final double lyricTop, lyricHeight;
   late final TextStyle titleStyle, artistStyle, lyricStyle, translationStyle;
@@ -218,7 +243,7 @@ class PosterDocument {
 
   double textHeightForPage(int page) => hasTranslation
       ? _measureRuns(_bilingualPages![page])
-      : measure(pages[page].trimRight(), lyricStyle, textWidth);
+      : measure(pages[page].trimRight(), lyricStyle, lyricWidth);
 
   TextSpan _spanForRuns(List<_LyricRun> runs) {
     var end = runs.length;
@@ -248,7 +273,7 @@ class PosterDocument {
       textHeightBehavior: const TextHeightBehavior(
         applyHeightToFirstAscent: false,
       ),
-    )..layout(maxWidth: textWidth);
+    )..layout(maxWidth: lyricWidth);
     final height = painter.height;
     painter.dispose();
     return height;
@@ -341,6 +366,169 @@ class PosterDocument {
 
   TextAlign get textAlign =>
       layout == '左对齐' ? TextAlign.left : TextAlign.center;
+
+  bool isElementVisible(PosterElement element, int page) => switch (element) {
+    PosterElement.background => hasBackgroundImage,
+    PosterElement.title => page == 0 && title.trim().isNotEmpty,
+    PosterElement.artist => page == 0 && artist.trim().isNotEmpty,
+    PosterElement.lyrics => true,
+    PosterElement.topWatermark => page == 0 && _hasTopWatermark,
+    PosterElement.bottomWatermark => _hasBottomWatermark,
+    PosterElement.topDecoration => page == 0 && showTopDecoration,
+    PosterElement.pageNumber => showPageNumbers,
+    PosterElement.record => layout == '唱片',
+    PosterElement.sticker => stickers.isNotEmpty,
+  };
+
+  bool get _hasTopWatermark =>
+      showTopWatermark && resolvedTopWatermark.trim().isNotEmpty;
+  bool get _hasBottomWatermark =>
+      showBottomWatermark && bottomWatermark.trim().isNotEmpty;
+  TextStyle get _frameStyle => TextStyle(
+    fontFamily: fontFamily,
+    fontFamilyFallback: chineseFontFallback,
+    fontSize: 12,
+    color: foreground,
+  );
+  TextStyle get _topWatermarkStyle => _frameStyle.copyWith(
+    color: readableAccent.withValues(alpha: .8),
+    letterSpacing: 1.3,
+  );
+  TextStyle get _bottomWatermarkStyle => _frameStyle.copyWith(
+    color: foreground.withValues(alpha: .55),
+    fontSize: 11,
+  );
+  TextStyle get _pageNumberStyle => _frameStyle.copyWith(color: readableAccent);
+  String _pageNumberText(int page) => '${page + 1} / ${pages.length}';
+  double get _topWatermarkWidth => textWidth - (showTopDecoration ? 24 : 0);
+  double get _pageNumberWidth => math.max(0, textWidth - 12);
+  Size _pageNumberSize(int page) => showPageNumbers
+      ? _paragraphSize(
+          TextSpan(text: _pageNumberText(page), style: _pageNumberStyle),
+          _pageNumberWidth,
+          maxLines: 1,
+        )
+      : Size.zero;
+  double _bottomWatermarkWidth(int page) => math.max(
+    0,
+    textWidth - (showPageNumbers ? _pageNumberSize(page).width + 12 : 0),
+  );
+  Size get _topWatermarkSize => _hasTopWatermark
+      ? _paragraphSize(
+          TextSpan(text: resolvedTopWatermark, style: _topWatermarkStyle),
+          _topWatermarkWidth,
+          maxLines: 1,
+        )
+      : Size.zero;
+  Size _bottomWatermarkSize(int page) => _hasBottomWatermark
+      ? _paragraphSize(
+          TextSpan(text: bottomWatermark, style: _bottomWatermarkStyle),
+          _bottomWatermarkWidth(page),
+          maxLines: 1,
+        )
+      : Size.zero;
+
+  double _footerTop(int page, double height) {
+    final rowHeight = math.max(
+      _bottomWatermarkSize(page).height,
+      _pageNumberSize(page).height,
+    );
+    return size.height - _footerBottom - (rowHeight + height) / 2;
+  }
+
+  /// Stable coordinates used to store edits independently of layout alignment.
+  Offset elementBasePosition(PosterElement element, int page) {
+    final margins = resolvedPageMargins;
+    return switch (element) {
+      PosterElement.title => Offset(margins.left, titleTop),
+      PosterElement.artist => Offset(margins.left, artistTop),
+      PosterElement.lyrics => Offset(margins.left, _baselineLyricTop(page)),
+      PosterElement.topWatermark => Offset(
+        margins.left,
+        _watermarkTop +
+            (showTopDecoration
+                ? math.max(0, 24 - _topWatermarkSize.height) / 2
+                : 0),
+      ),
+      PosterElement.topDecoration => Offset(
+        size.width - margins.right - 24,
+        _watermarkTop + math.max(0, _topWatermarkSize.height - 24) / 2,
+      ),
+      PosterElement.bottomWatermark => Offset(
+        margins.left,
+        _footerTop(page, _bottomWatermarkSize(page).height),
+      ),
+      PosterElement.pageNumber => Offset(
+        size.width - margins.right - _pageNumberSize(page).width,
+        _footerTop(page, _pageNumberSize(page).height),
+      ),
+      PosterElement.record => Offset(size.width * .64, size.width * .18),
+      PosterElement.background => Offset(
+        (1 - backgroundScale) * size.width / 2,
+        (1 - backgroundScale) * size.height / 2,
+      ),
+      PosterElement.sticker => Offset.zero,
+    };
+  }
+
+  /// The upper left of the drawn element in paper points. For a text block
+  /// with centered lines this is the bounding box, not the first glyph.
+  Offset elementPosition(PosterElement element, int page) {
+    final baseline = elementBasePosition(element, page);
+    if (element == PosterElement.background) return baseline + backgroundOffset;
+    if (element == PosterElement.sticker) {
+      return stickers.firstOrNull?.position ?? baseline;
+    }
+    final offset = elementOffsets[element];
+    if (offset != null) {
+      return element == PosterElement.lyrics
+          ? Offset(lyricLeft, lyricTopForPage(page))
+          : baseline + offset;
+    }
+    if (element == PosterElement.lyrics) {
+      final box = _paragraphSize(pageTextSpan(page), lyricWidth);
+      final x = textAlign == TextAlign.center
+          ? (lyricWidth - box.width) / 2
+          : 0.0;
+      final y = _hasCustomVerticalMargins
+          ? 0.0
+          : math.max(0, lyricHeightForPage(page) - box.height) / 2;
+      return baseline + Offset(x, y);
+    }
+    if (textAlign == TextAlign.center &&
+        (element == PosterElement.title || element == PosterElement.artist)) {
+      final isTitle = element == PosterElement.title;
+      final box = _paragraphSize(
+        TextSpan(
+          text: isTitle ? title : artist,
+          style: isTitle ? titleStyle : artistStyle,
+        ),
+        textWidth,
+        maxLines: 2,
+      );
+      return baseline + Offset((textWidth - box.width) / 2, 0);
+    }
+    return baseline;
+  }
+
+  static const _textHeightBehavior = TextHeightBehavior(
+    applyHeightToFirstAscent: false,
+  );
+
+  static Size _paragraphSize(TextSpan span, double width, {int? maxLines}) {
+    if (width <= 0) return Size.zero;
+    final painter = TextPainter(
+      text: span,
+      textDirection: TextDirection.ltr,
+      textScaler: TextScaler.noScaling,
+      textHeightBehavior: _textHeightBehavior,
+      maxLines: maxLines,
+      ellipsis: maxLines == null ? null : '…',
+    )..layout(maxWidth: width);
+    final size = painter.size;
+    painter.dispose();
+    return size;
+  }
 
   static EdgeInsets defaultPageMargins(Size size, String layout) {
     final horizontal = size.width * (layout == '左对齐' ? .12 : .1);
@@ -436,8 +624,10 @@ class PosterPage extends StatelessWidget {
     required this.document,
     required this.page,
     this.onElementTap,
+    this.onElementDragUpdate,
     this.onBackgroundScaleStart,
     this.onBackgroundScaleUpdate,
+    this.onStickerTap,
     this.onStickerScaleStart,
     this.onStickerScaleUpdate,
     super.key,
@@ -445,262 +635,205 @@ class PosterPage extends StatelessWidget {
   final PosterDocument document;
   final int page;
   final ValueChanged<PosterElement>? onElementTap;
+  final void Function(PosterElement, DragUpdateDetails)? onElementDragUpdate;
   final VoidCallback? onBackgroundScaleStart;
   final ValueChanged<ScaleUpdateDetails>? onBackgroundScaleUpdate;
+  final ValueChanged<int>? onStickerTap;
   final ValueChanged<int>? onStickerScaleStart;
   final void Function(int, ScaleUpdateDetails)? onStickerScaleUpdate;
 
   @override
   Widget build(BuildContext context) {
     final doc = document;
-    final margins = doc.resolvedPageMargins;
-    final printTextScaler = doc._hasCustomPageMargins
-        ? TextScaler.noScaling
-        : null;
-    final pageNumber = Text(
-      '${page + 1} / ${doc.pages.length}',
-      style: TextStyle(color: doc.readableAccent, fontSize: 12),
-      textScaler: printTextScaler,
-    );
     return SizedBox.fromSize(
       size: doc.size,
       child: DefaultTextStyle(
-        style: TextStyle(
-          color: doc.foreground,
-          fontFamily: doc.fontFamily,
-          fontFamilyFallback: chineseFontFallback,
-          fontSize: 12,
-        ),
-        textHeightBehavior: const TextHeightBehavior(
-          applyHeightToFirstAscent: false,
-        ),
-        child: Stack(
-          children: [
-            Positioned.fill(child: ColoredBox(color: doc.background)),
-            if (doc.backgroundImage != null)
-              Positioned.fill(
-                child: ClipRect(
-                  child: Transform.translate(
-                    offset: doc.backgroundOffset,
-                    child: Transform.scale(
-                      scale: doc.backgroundScale,
-                      child: Image.memory(
-                        doc.backgroundImage!,
-                        fit: BoxFit.cover,
+        style: doc._frameStyle,
+        textHeightBehavior: PosterDocument._textHeightBehavior,
+        child: ClipRect(
+          child: Stack(
+            children: [
+              Positioned.fill(child: ColoredBox(color: doc.background)),
+              if (doc.hasBackgroundImage)
+                Positioned.fill(
+                  child: ClipRect(
+                    child: Transform.translate(
+                      offset: doc.backgroundOffset,
+                      child: Transform.scale(
+                        scale: doc.backgroundScale,
+                        child: doc.backgroundImage != null
+                            ? Image.memory(
+                                doc.backgroundImage!,
+                                fit: BoxFit.cover,
+                              )
+                            : Image.network(
+                                doc.coverUrl,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) =>
+                                    const SizedBox.shrink(),
+                              ),
                       ),
                     ),
                   ),
                 ),
-              )
-            else if (doc.useAlbumCover && doc.coverUrl.isNotEmpty)
               Positioned.fill(
-                child: Image.network(
-                  doc.coverUrl,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
-              ),
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: onElementTap == null
-                    ? null
-                    : () => onElementTap!(PosterElement.background),
-                onScaleStart: onBackgroundScaleStart == null
-                    ? null
-                    : (_) => onBackgroundScaleStart!(),
-                onScaleUpdate: onBackgroundScaleUpdate,
-                child: ColoredBox(
-                  color: doc.hasBackgroundImage
-                      ? doc.background.withValues(alpha: doc.overlay)
-                      : Colors.transparent,
-                ),
-              ),
-            ),
-            if (doc.layout == '唱片')
-              Positioned(
-                right: -doc.size.width * .18,
-                top: doc.size.width * .18,
-                child: _record(doc.size.width * .54, doc.accent),
-              ),
-            if (page == 0 &&
-                ((doc.showTopWatermark &&
-                        doc.resolvedTopWatermark.trim().isNotEmpty) ||
-                    doc.showTopDecoration))
-              Positioned(
-                top: doc._watermarkTop,
-                left: margins.left,
-                right: margins.right,
                 child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
+                  behavior: HitTestBehavior.translucent,
                   onTap: onElementTap == null
                       ? null
-                      : () => onElementTap!(PosterElement.topWatermark),
-                  child: Row(
-                    children: [
-                      if (doc.showTopWatermark &&
-                          doc.resolvedTopWatermark.trim().isNotEmpty)
-                        Expanded(
-                          child: Text(
-                            doc.resolvedTopWatermark,
-                            key: const ValueKey('poster-top-watermark'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textScaler: printTextScaler,
-                            style: TextStyle(
-                              color: doc.readableAccent.withValues(alpha: .8),
-                              fontSize: 12,
-                              letterSpacing: 1.3,
-                            ),
-                          ),
-                        )
-                      else
-                        const Spacer(),
-                      if (doc.showTopDecoration)
-                        Icon(
-                          Icons.graphic_eq,
-                          key: const ValueKey('poster-top-decoration'),
-                          color: doc.readableAccent,
-                          size: 24,
-                        ),
-                    ],
+                      : () => onElementTap!(PosterElement.background),
+                  onScaleStart:
+                      !doc.hasBackgroundImage || onBackgroundScaleStart == null
+                      ? null
+                      : (_) => onBackgroundScaleStart!(),
+                  onScaleUpdate: doc.hasBackgroundImage
+                      ? onBackgroundScaleUpdate
+                      : null,
+                  child: ColoredBox(
+                    color: doc.hasBackgroundImage
+                        ? doc.background.withValues(alpha: doc.overlay)
+                        : Colors.transparent,
                   ),
                 ),
               ),
-            if (page == 0)
-              Positioned(
-                top: doc.titleTop,
-                left: margins.left,
-                width: doc.textWidth,
-                child: GestureDetector(
-                  onTap: onElementTap == null
-                      ? null
-                      : () => onElementTap!(PosterElement.title),
+              if (doc.isElementVisible(PosterElement.record, page))
+                _element(
+                  PosterElement.record,
+                  child: _record(doc.size.width * .54, doc.accent),
+                ),
+              if (doc.isElementVisible(PosterElement.topWatermark, page))
+                _element(
+                  PosterElement.topWatermark,
+                  maxWidth:
+                      doc.elementOffsets.containsKey(PosterElement.topWatermark)
+                      ? doc.textWidth
+                      : doc._topWatermarkWidth,
+                  child: Text(
+                    doc.resolvedTopWatermark,
+                    key: const ValueKey('poster-top-watermark'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: TextScaler.noScaling,
+                    style: doc._topWatermarkStyle,
+                  ),
+                ),
+              if (doc.isElementVisible(PosterElement.topDecoration, page))
+                _element(
+                  PosterElement.topDecoration,
+                  child: Icon(
+                    Icons.graphic_eq,
+                    key: const ValueKey('poster-top-decoration'),
+                    color: doc.readableAccent,
+                    size: 24,
+                  ),
+                ),
+              if (doc.isElementVisible(PosterElement.title, page))
+                _element(
+                  PosterElement.title,
+                  maxWidth: doc.textWidth,
                   child: Text(
                     doc.title,
                     textAlign: doc.textAlign,
                     style: doc.titleStyle,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    textScaler: printTextScaler,
+                    textScaler: TextScaler.noScaling,
                   ),
                 ),
-              ),
-            if (page == 0)
-              Positioned(
-                top: doc.artistTop,
-                left: margins.left,
-                width: doc.textWidth,
-                child: GestureDetector(
-                  onTap: onElementTap == null
-                      ? null
-                      : () => onElementTap!(PosterElement.artist),
+              if (doc.isElementVisible(PosterElement.artist, page))
+                _element(
+                  PosterElement.artist,
+                  maxWidth: doc.textWidth,
                   child: Text(
                     doc.artist,
                     textAlign: doc.textAlign,
                     style: doc.artistStyle,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    textScaler: printTextScaler,
+                    textScaler: TextScaler.noScaling,
                   ),
                 ),
+              _element(
+                PosterElement.lyrics,
+                maxWidth: doc.lyricWidth,
+                child: doc.hasTranslation
+                    ? Text.rich(
+                        doc.pageTextSpan(page),
+                        key: const ValueKey('poster-lyrics'),
+                        textAlign: doc.textAlign,
+                        style: doc.lyricStyle,
+                        textScaler: TextScaler.noScaling,
+                      )
+                    : Text(
+                        doc.pages[page].trimRight(),
+                        key: const ValueKey('poster-lyrics'),
+                        textAlign: doc.textAlign,
+                        style: doc.lyricStyle,
+                        textScaler: TextScaler.noScaling,
+                      ),
               ),
-            Positioned(
-              top: doc.lyricTopForPage(page),
-              left: margins.left,
-              width: doc.textWidth,
-              height: doc.lyricHeightForPage(page),
-              child: GestureDetector(
-                onTap: onElementTap == null
-                    ? null
-                    : () => onElementTap!(PosterElement.lyrics),
-                child: Align(
-                  alignment: doc.layout == '左对齐'
-                      ? Alignment.centerLeft
-                      : Alignment.center,
-                  child: doc.hasTranslation
-                      ? Text.rich(
-                          doc.pageTextSpan(page),
-                          key: const ValueKey('poster-lyrics'),
-                          textAlign: doc.textAlign,
-                          style: doc.lyricStyle,
-                          textScaler: TextScaler.noScaling,
-                          textHeightBehavior: const TextHeightBehavior(
-                            applyHeightToFirstAscent: false,
-                          ),
-                        )
-                      : Text(
-                          doc.pages[page].trimRight(),
-                          key: const ValueKey('poster-lyrics'),
-                          textAlign: doc.textAlign,
-                          style: doc.lyricStyle,
-                          textScaler: TextScaler.noScaling,
-                        ),
+              for (var index = 0; index < doc.stickers.length; index++)
+                _sticker(doc.stickers[index], index),
+              if (doc.isElementVisible(PosterElement.bottomWatermark, page))
+                _element(
+                  PosterElement.bottomWatermark,
+                  maxWidth:
+                      doc.elementOffsets.containsKey(
+                        PosterElement.bottomWatermark,
+                      )
+                      ? doc.textWidth
+                      : doc._bottomWatermarkWidth(page),
+                  child: Text(
+                    doc.bottomWatermark,
+                    key: const ValueKey('poster-bottom-watermark'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: TextScaler.noScaling,
+                    style: doc._bottomWatermarkStyle,
+                  ),
                 ),
-              ),
-            ),
-            for (var index = 0; index < doc.stickers.length; index++)
-              _sticker(doc.stickers[index], index),
-            Positioned(
-              bottom: doc._footerBottom,
-              left: margins.left,
-              right: margins.right,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: doc._hasCustomPageMargins
-                      ? PosterDocument._maxFooterHeight
-                      : double.infinity,
+              if (doc.isElementVisible(PosterElement.pageNumber, page))
+                _element(
+                  PosterElement.pageNumber,
+                  maxWidth: doc._pageNumberWidth,
+                  child: Text(
+                    doc._pageNumberText(page),
+                    key: const ValueKey('poster-page-number'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: TextScaler.noScaling,
+                    style: doc._pageNumberStyle,
+                  ),
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child:
-                          doc.showBottomWatermark &&
-                              doc.bottomWatermark.trim().isNotEmpty
-                          ? GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: onElementTap == null
-                                  ? null
-                                  : () => onElementTap!(
-                                      PosterElement.bottomWatermark,
-                                    ),
-                              child: Text(
-                                doc.bottomWatermark,
-                                key: const ValueKey('poster-bottom-watermark'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textScaler: printTextScaler,
-                                style: TextStyle(
-                                  color: doc.foreground.withValues(alpha: .55),
-                                  fontSize: 11,
-                                ),
-                              ),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                    if (doc.showPageNumbers) const SizedBox(width: 12),
-                    if (doc.showPageNumbers)
-                      if (!doc._hasCustomPageMargins)
-                        pageNumber
-                      else
-                        ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: doc.textWidth - 12,
-                          ),
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: pageNumber,
-                          ),
-                        )
-                    else
-                      const SizedBox.shrink(),
-                  ],
-                ),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
+      ),
+    );
+  }
+
+  Widget _element(
+    PosterElement element, {
+    required Widget child,
+    double? maxWidth,
+  }) {
+    final position = document.elementPosition(element, page);
+    return Positioned(
+      key: ValueKey('poster-element-${element.name}'),
+      left: position.dx,
+      top: position.dy,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onElementTap == null ? null : () => onElementTap!(element),
+        onPanUpdate: onElementDragUpdate == null
+            ? null
+            : (details) => onElementDragUpdate!(element, details),
+        child: maxWidth == null
+            ? child
+            : ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxWidth),
+                child: child,
+              ),
       ),
     );
   }
@@ -709,7 +842,9 @@ class PosterPage extends StatelessWidget {
     left: sticker.position.dx,
     top: sticker.position.dy,
     child: GestureDetector(
-      onTap: onElementTap == null
+      onTap: onStickerTap != null
+          ? () => onStickerTap!(index)
+          : onElementTap == null
           ? null
           : () => onElementTap!(PosterElement.sticker),
       onScaleStart: onStickerScaleStart == null
@@ -770,6 +905,9 @@ enum PosterElement {
   sticker,
   topWatermark,
   bottomWatermark,
+  topDecoration,
+  pageNumber,
+  record,
 }
 
 class PosterSticker {

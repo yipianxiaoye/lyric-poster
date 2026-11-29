@@ -16,6 +16,7 @@ import 'poster_renderer.dart';
 import 'poster_export.dart' show posterPngFileName, posterPdfFileName;
 import 'history_store.dart';
 import 'editor_fields.dart';
+import 'element_position_tools.dart';
 import 'about_page.dart';
 import 'app_motion.dart';
 import 'app_updates.dart';
@@ -132,6 +133,7 @@ class PosterController extends ChangeNotifier {
   int maxLinesPerPage = defaultMaxLinesPerPage;
   String layout = '居中', dimensions = 'A4 竖版';
   EdgeInsets? _pageMargins;
+  final _elementOffsets = <PosterElement, Offset>{};
   bool get hasCustomPageMargins => _pageMargins != null;
   EdgeInsets get pageMargins =>
       _pageMargins ??
@@ -245,6 +247,7 @@ class PosterController extends ChangeNotifier {
           titleSize: titleSize,
           lyricSize: lyricSize,
           pageMargins: _pageMargins,
+          elementOffsets: _elementOffsets,
           showTranslation: showTranslation,
           translationSize: translationSize,
           translationFontFamily: translationFontFamily,
@@ -341,6 +344,11 @@ class PosterController extends ChangeNotifier {
     'dimensions': dimensions,
     if (_pageMargins case final margins?)
       'pageMargins': [margins.left, margins.top, margins.right, margins.bottom],
+    if (_elementOffsets.isNotEmpty)
+      'elementOffsets': {
+        for (final entry in _elementOffsets.entries)
+          entry.key.name: [entry.value.dx, entry.value.dy],
+      },
     'titleSize': titleSize,
     'lyricSize': lyricSize,
     'showTranslation': showTranslation,
@@ -481,6 +489,16 @@ class PosterController extends ChangeNotifier {
               (savedMargins[2] as num).toDouble(),
               (savedMargins[3] as num).toDouble(),
             );
+      final savedPositions = data['elementOffsets'] as Map?;
+      final restoredPositions = <PosterElement, Offset>{};
+      for (final element in PosterElement.values) {
+        if (savedPositions?[element.name] case [
+          num x,
+          num y,
+        ] when x.isFinite && y.isFinite) {
+          restoredPositions[element] = Offset(x.toDouble(), y.toDouble());
+        }
+      }
       final restoredShowTranslation = data['showTranslation'] as bool? ?? true;
       final restoredTranslationSize =
           (data['translationSize'] as num?)?.toDouble() ?? 12;
@@ -522,6 +540,7 @@ class PosterController extends ChangeNotifier {
         translationFontFamily: restoredTranslationFont,
         fontFamily: restoredFont,
         pageMargins: restoredMargins,
+        elementOffsets: restoredPositions,
         maxLinesPerPage: restoredMaxLines.clamp(8, 40),
         background: restoredBackground,
         accent: restoredAccent,
@@ -542,6 +561,9 @@ class PosterController extends ChangeNotifier {
       layout = restoredLayout;
       dimensions = restoredDimensions;
       _pageMargins = restoredMargins;
+      _elementOffsets
+        ..clear()
+        ..addAll(restoredPositions);
       titleSize = restoredTitleSize;
       lyricSize = restoredLyricSize;
       showTranslation = restoredShowTranslation;
@@ -889,6 +911,88 @@ class PosterController extends ChangeNotifier {
     return true;
   }
 
+  Offset elementPosition(PosterElement element, {int? stickerIndex}) {
+    if (element == PosterElement.sticker) {
+      return _validSticker(stickerIndex)
+          ? stickers[stickerIndex!].position
+          : Offset.zero;
+    }
+    return document?.elementPosition(element, lyricPage) ?? Offset.zero;
+  }
+
+  bool setElementPosition(
+    PosterElement element,
+    Offset position, {
+    int? stickerIndex,
+  }) {
+    if (!position.isFinite || selected == null) return false;
+    if (element == PosterElement.lyrics &&
+        (position.dx < 0 || position.dy < 0)) {
+      return false;
+    }
+    final paper = PosterDocument.paperSize(dimensions);
+    if (position.dx.abs() > paper.width * 4 ||
+        position.dy.abs() > paper.height * 4) {
+      return false;
+    }
+    if (element == PosterElement.sticker) {
+      if (!_validSticker(stickerIndex)) return false;
+      stickers[stickerIndex!].position = position;
+    } else if (element == PosterElement.background) {
+      if (!(document?.hasBackgroundImage ?? false)) return false;
+      backgroundOffset =
+          position - paper.center(Offset.zero) * (1 - backgroundScale);
+    } else {
+      final doc = document!;
+      return _applyElementOffset(
+        element,
+        position - doc.elementBasePosition(element, lyricPage),
+      );
+    }
+    _designChanged();
+    return true;
+  }
+
+  bool resetElementPosition(PosterElement element, {int? stickerIndex}) {
+    if (element == PosterElement.background) {
+      backgroundOffset = Offset.zero;
+    } else if (element == PosterElement.sticker) {
+      if (!_validSticker(stickerIndex)) return false;
+      stickers[stickerIndex!].position = _defaultStickerPosition;
+    } else {
+      return _applyElementOffset(element, null);
+    }
+    _designChanged();
+    return true;
+  }
+
+  bool _validSticker(int? index) =>
+      index != null && index >= 0 && index < stickers.length;
+
+  bool _applyElementOffset(PosterElement element, Offset? offset) {
+    final previous = _elementOffsets[element];
+    if (previous == offset) return true;
+    if (offset == null) {
+      _elementOffsets.remove(element);
+    } else {
+      _elementOffsets[element] = offset;
+    }
+    if (element == PosterElement.lyrics) {
+      try {
+        lyricPage = lyricPage.clamp(0, lyricPageCount - 1);
+      } on StateError {
+        if (previous == null) {
+          _elementOffsets.remove(element);
+        } else {
+          _elementOffsets[element] = previous;
+        }
+        return false;
+      }
+    }
+    _designChanged();
+    return true;
+  }
+
   bool setTitleSize(double value) {
     if (!value.isFinite || value < 4 || value > 144) return false;
     final previous = titleSize;
@@ -1089,13 +1193,14 @@ class PosterController extends ChangeNotifier {
     _designChanged();
   }
 
-  void addSticker(Uint8List bytes) {
+  Offset get _defaultStickerPosition {
     final size = PosterDocument.paperSize(dimensions);
+    return Offset(size.width * .08, size.height * .18);
+  }
+
+  void addSticker(Uint8List bytes) {
     stickers.add(
-      PosterSticker(
-        bytes: bytes,
-        position: Offset(size.width * .08, size.height * .18),
-      ),
+      PosterSticker(bytes: bytes, position: _defaultStickerPosition),
     );
     _designChanged();
   }
@@ -1161,6 +1266,8 @@ class PosterWorkspace extends StatefulWidget {
   State<PosterWorkspace> createState() => _PosterWorkspaceState();
 }
 
+typedef _PositionTarget = ({PosterElement element, int? stickerIndex});
+
 class _PosterWorkspaceState extends State<PosterWorkspace> {
   PosterController get controller => widget.controller;
   final previewKey = GlobalKey();
@@ -1170,7 +1277,18 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
   String editorSection = '排版与纸张';
   bool toolsVisible = true;
   int marginFieldRevision = 0;
-  static const editorSections = ['排版与纸张', '文字与字体', '背景与颜色', '图片与贴纸', '上下水印'];
+  _PositionTarget positionTarget = (
+    element: PosterElement.lyrics,
+    stickerIndex: null,
+  );
+  static const editorSections = [
+    '排版与纸张',
+    '元素位置',
+    '文字与字体',
+    '背景与颜色',
+    '图片与贴纸',
+    '上下水印',
+  ];
 
   @override
   void initState() {
@@ -2068,6 +2186,7 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
                 child: SingleChildScrollView(
                   key: PageStorageKey('editor-$editorSection'),
                   child: switch (editorSection) {
+                    '元素位置' => buildElementPositions(),
                     '文字与字体' => buildTextTools(),
                     '背景与颜色' => buildColorTools(),
                     '图片与贴纸' => buildImageTools(),
@@ -2301,7 +2420,24 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
     identity: (controller.selected, controller.lyricPage),
     child: RepaintBoundary(
       key: previewKey,
-      child: PosterCanvas(controller: controller, onElementTap: editElement),
+      child: PosterCanvas(
+        controller: controller,
+        editable: controller.currentTab == 1,
+        onElementTap: editElement,
+        onStickerTap: (index) {
+          if (editorSection == '元素位置') {
+            selectPositionTarget(
+              PosterElement.sticker,
+              stickerIndex: index,
+              reveal: true,
+            );
+          } else {
+            editElement(PosterElement.sticker);
+          }
+        },
+        onElementDragged: (element, index) =>
+            selectPositionTarget(element, stickerIndex: index),
+      ),
     ),
   );
 
@@ -2514,13 +2650,6 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
             ),
           ],
         ),
-        const Padding(
-          padding: EdgeInsets.only(bottom: 8),
-          child: Text(
-            '底部为页码和水印保留空间。',
-            style: TextStyle(fontSize: 11, color: Colors.white54),
-          ),
-        ),
         KeyedSubtree(
           key: ValueKey((
             controller.selected,
@@ -2680,11 +2809,124 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
     ],
   );
 
+  void selectPositionTarget(
+    PosterElement element, {
+    int? stickerIndex,
+    bool reveal = false,
+  }) {
+    final target = (element: element, stickerIndex: stickerIndex);
+    final showTools = toolsVisible || reveal;
+    if (positionTarget == target &&
+        toolsVisible == showTools &&
+        (!showTools || editorSection == '元素位置')) {
+      return;
+    }
+    setState(() {
+      positionTarget = target;
+      toolsVisible = showTools;
+      if (showTools) editorSection = '元素位置';
+    });
+  }
+
+  Widget buildElementPositions() {
+    final doc = controller.document;
+    if (doc == null) return const Text('选中歌曲后可调整海报元素的位置。');
+    final elements = <(PosterElement, String)>[
+      (PosterElement.lyrics, doc.hasTranslation ? '歌词与译文' : '歌词'),
+      (PosterElement.title, '歌曲标题'),
+      (PosterElement.artist, '歌手'),
+      (PosterElement.topWatermark, '上方水印'),
+      (PosterElement.bottomWatermark, '下方水印'),
+      (PosterElement.topDecoration, '顶部装饰'),
+      (PosterElement.pageNumber, '页码'),
+      (PosterElement.record, '唱片装饰'),
+      (
+        PosterElement.background,
+        controller.backgroundImage == null ? '专辑封面背景' : '背景图',
+      ),
+    ];
+    final options = <({_PositionTarget target, String label})>[
+      for (final (element, label) in elements)
+        if (element == PosterElement.lyrics ||
+            doc.isElementVisible(element, 0) ||
+            doc.isElementVisible(element, controller.lyricPage))
+          (target: (element: element, stickerIndex: null), label: label),
+      for (var index = 0; index < controller.stickers.length; index++)
+        (
+          target: (element: PosterElement.sticker, stickerIndex: index),
+          label: '贴纸 ${index + 1}',
+        ),
+    ];
+    final selectedIndex = options.indexWhere(
+      (item) => item.target == positionTarget,
+    );
+    final activeIndex = selectedIndex < 0 ? 0 : selectedIndex;
+    final target = options[activeIndex].target;
+    final visibleOnPage =
+        target.element == PosterElement.sticker ||
+        doc.isElementVisible(target.element, controller.lyricPage);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!visibleOnPage)
+          TextButton(
+            onPressed: () => controller.setLyricPage(0),
+            child: const Text('此元素在首页，前往首页'),
+          ),
+        ElementPositionTools(
+          key: ValueKey(target),
+          labels: [for (final option in options) option.label],
+          selectedIndex: activeIndex,
+          enabled: visibleOnPage,
+          onSelected: (index) {
+            final next = options[index].target;
+            if (next.element != PosterElement.sticker &&
+                !doc.isElementVisible(next.element, controller.lyricPage)) {
+              controller.setLyricPage(0);
+            }
+            selectPositionTarget(next.element, stickerIndex: next.stickerIndex);
+          },
+          position: controller.elementPosition(
+            target.element,
+            stickerIndex: target.stickerIndex,
+          ),
+          paperSize: doc.size,
+          positionBounds: target.element == PosterElement.lyrics
+              ? Offset.zero & doc.size
+              : null,
+          onPositionChanged: (position) => controller.setElementPosition(
+            target.element,
+            position,
+            stickerIndex: target.stickerIndex,
+          ),
+          onReset: () {
+            if (!controller.resetElementPosition(
+              target.element,
+              stickerIndex: target.stickerIndex,
+            )) {
+              toast(context, '默认位置的空间不足，请调小页边距或字号。');
+            }
+          },
+        ),
+      ],
+    );
+  }
+
   void editElement(PosterElement element) {
+    if (editorSection == '元素位置' && element != PosterElement.sticker) {
+      if (element != PosterElement.background ||
+          (controller.document?.hasBackgroundImage ?? false)) {
+        selectPositionTarget(element, reveal: true);
+        return;
+      }
+    }
     selectEditorSection(switch (element) {
       PosterElement.background => '背景与颜色',
       PosterElement.sticker => '图片与贴纸',
-      PosterElement.topWatermark || PosterElement.bottomWatermark => '上下水印',
+      PosterElement.topWatermark ||
+      PosterElement.bottomWatermark ||
+      PosterElement.topDecoration => '上下水印',
+      PosterElement.pageNumber || PosterElement.record => '排版与纸张',
       _ => '文字与字体',
     });
   }
@@ -3171,9 +3413,19 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
 }
 
 class PosterCanvas extends StatelessWidget {
-  const PosterCanvas({required this.controller, this.onElementTap, super.key});
+  const PosterCanvas({
+    required this.controller,
+    this.editable = true,
+    this.onElementTap,
+    this.onStickerTap,
+    this.onElementDragged,
+    super.key,
+  });
   final PosterController controller;
+  final bool editable;
   final ValueChanged<PosterElement>? onElementTap;
+  final ValueChanged<int>? onStickerTap;
+  final void Function(PosterElement, int?)? onElementDragged;
 
   @override
   Widget build(BuildContext context) {
@@ -3188,6 +3440,7 @@ class PosterCanvas extends StatelessWidget {
       );
     }
     final document = controller.document!;
+    final canMoveBackground = editable && document.hasBackgroundImage;
     return AspectRatio(
       aspectRatio: document.size.width / document.size.height,
       child: FittedBox(
@@ -3195,17 +3448,46 @@ class PosterCanvas extends StatelessWidget {
         child: PosterPage(
           document: document,
           page: controller.lyricPage.clamp(0, document.pages.length - 1),
-          onElementTap: onElementTap,
-          onBackgroundScaleStart: controller.beginBackgroundGesture,
-          onBackgroundScaleUpdate: (details) => controller
-              .updateBackgroundGesture(details.focalPointDelta, details.scale),
-          onStickerScaleStart: controller.beginStickerGesture,
-          onStickerScaleUpdate: (index, details) =>
-              controller.updateStickerGesture(
-                index,
-                details.focalPointDelta,
-                details.scale,
-              ),
+          onElementTap: editable ? onElementTap : null,
+          onStickerTap: editable ? onStickerTap : null,
+          onElementDragUpdate: editable
+              ? (element, details) {
+                  final position =
+                      controller.elementPosition(element) + details.delta;
+                  final next = element == PosterElement.lyrics
+                      ? Offset(
+                          position.dx.clamp(0.0, document.size.width),
+                          position.dy.clamp(0.0, document.size.height),
+                        )
+                      : position;
+                  if (controller.setElementPosition(element, next)) {
+                    onElementDragged?.call(element, null);
+                  }
+                }
+              : null,
+          onBackgroundScaleStart: canMoveBackground
+              ? controller.beginBackgroundGesture
+              : null,
+          onBackgroundScaleUpdate: canMoveBackground
+              ? (details) {
+                  controller.updateBackgroundGesture(
+                    details.focalPointDelta,
+                    details.scale,
+                  );
+                  onElementDragged?.call(PosterElement.background, null);
+                }
+              : null,
+          onStickerScaleStart: editable ? controller.beginStickerGesture : null,
+          onStickerScaleUpdate: editable
+              ? (index, details) {
+                  controller.updateStickerGesture(
+                    index,
+                    details.focalPointDelta,
+                    details.scale,
+                  );
+                  onElementDragged?.call(PosterElement.sticker, index);
+                }
+              : null,
         ),
       ),
     );
