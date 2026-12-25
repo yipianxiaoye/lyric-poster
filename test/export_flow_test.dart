@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lyric_poster/font_library.dart';
 import 'package:lyric_poster/main.dart';
+import 'package:lyric_poster/poster_document.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class RecordingFilePicker extends FilePickerPlatform {
@@ -43,8 +44,16 @@ void main() {
   });
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  for (final multiPage in [false, true]) {
-    testWidgets('保存对话框使用歌曲名，PNG 页码与 PDF 全部页面保持正确 $multiPage', (tester) async {
+  for (final (multiPage, layout, columns) in [
+    (false, LyricLayout.paginated, 2),
+    (true, LyricLayout.paginated, 2),
+    (false, LyricLayout.singlePage, 1),
+    (false, LyricLayout.singlePage, 2),
+    (false, LyricLayout.singlePage, 4),
+  ]) {
+    testWidgets('保存对话框使用歌曲名，PNG 页码与 PDF 全部页面保持正确 $multiPage $layout $columns', (
+      tester,
+    ) async {
       final originalPicker = FilePickerPlatform.instance;
       final picker = RecordingFilePicker();
       FilePickerPlatform.instance = picker;
@@ -60,10 +69,16 @@ void main() {
           artist: '歌手',
           album: '专辑',
           coverUrl: '',
-          lyrics: multiPage ? '第一行\n第二行\n第三行\n第四行\n第五行' : '把喜欢的句子留在这一页',
+          lyrics: layout != LyricLayout.paginated
+              ? List.generate(40, (index) => '测试第 $index 行').join('\n')
+              : multiPage
+              ? '第一行\n第二行\n第三行\n第四行\n第五行'
+              : '把喜欢的句子留在这一页',
         )
         ..dimensions = 'A6 竖版'
         ..maxLinesPerPage = 2
+        ..lyricLayout = layout
+        ..lyricColumns = columns
         ..currentTab = 2;
       addTearDown(controller.dispose);
       final expectedPageCount = controller.document!.pages.length;

@@ -243,4 +243,34 @@ void main() {
     await original.openDraft(entry);
     expect(original.hasCustomPageMargins, isFalse);
   });
+
+  test('单页多栏草稿保留栏数、设定字号和分页行数，按恢复的纸张重新适配', () async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = _MemoryStorage();
+    final original = PosterController(history: HistoryStore(storage: storage));
+    final restored = PosterController(history: HistoryStore(storage: storage));
+    addTearDown(original.dispose);
+    addTearDown(restored.dispose);
+    await original.loadPreferences();
+    await original.addManualTrack();
+    expect(original.setLyricLayout(LyricLayout.singlePage, columns: 3), isTrue);
+    expect(original.setLyricSize(24), isTrue);
+    expect(original.setPageMargins(const EdgeInsets.all(50)), isTrue);
+    await original.setMaxLinesPerPage(9, persist: false);
+    expect(original.updateSelected(lyrics: '测试短句\n' * 60), isTrue);
+    final size = original.document!.printedLyricSize;
+    expect(size, lessThan(24));
+    await original.saveDraft();
+    await restored.loadPreferences();
+    await restored.openDraft(restored.history.drafts.single);
+    expect(restored.lyricLayout, LyricLayout.singlePage);
+    expect(restored.lyricColumns, 3);
+    expect(restored.document!.effectiveColumns, 3);
+    expect(restored.lyricSize, 24);
+    expect(restored.document!.printedLyricSize, size);
+    expect(restored.lyricPageCount, 1);
+    expect(restored.setLyricLayout(LyricLayout.paginated), isTrue);
+    expect(restored.maxLinesPerPage, 9);
+    expect(restored.lyricPageCount, greaterThan(1));
+  });
 }

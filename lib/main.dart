@@ -131,6 +131,8 @@ class PosterController extends ChangeNotifier {
   String searchQuery = '';
   int currentTab = 0, lyricPage = 0;
   int maxLinesPerPage = defaultMaxLinesPerPage;
+  LyricLayout lyricLayout = LyricLayout.paginated;
+  int lyricColumns = 2;
   String layout = '居中', dimensions = 'A4 竖版';
   EdgeInsets? _pageMargins;
   final _elementOffsets = <PosterElement, Offset>{};
@@ -262,6 +264,8 @@ class PosterController extends ChangeNotifier {
           useAlbumCover: useAlbumCover,
           fontFamily: fonts.selectedFamily,
           maxLinesPerPage: maxLinesPerPage,
+          lyricLayout: lyricLayout,
+          lyricColumns: lyricColumns,
           topWatermark: topWatermark,
           bottomWatermark: bottomWatermark,
           showTopWatermark: showTopWatermark,
@@ -269,7 +273,8 @@ class PosterController extends ChangeNotifier {
           showTopDecoration: showTopDecoration,
         );
 
-  int get lyricPageCount => document?.pages.length ?? 1;
+  int get lyricPageCount =>
+      lyricLayout == LyricLayout.paginated ? document?.pages.length ?? 1 : 1;
   List<String> get currentLyricPageLines =>
       document?.pages[lyricPage.clamp(0, lyricPageCount - 1)].trim().split(
         '\n',
@@ -360,6 +365,8 @@ class PosterController extends ChangeNotifier {
     'showBottomWatermark': showBottomWatermark,
     'showTopDecoration': showTopDecoration,
     'maxLinesPerPage': maxLinesPerPage,
+    'lyricLayout': lyricLayout.name,
+    'lyricColumns': lyricColumns,
     'background': background.toARGB32(),
     'accent': accent.toARGB32(),
     'overlay': overlay,
@@ -511,6 +518,16 @@ class PosterController extends ChangeNotifier {
           : defaultFontFamily;
       final restoredMaxLines =
           (data['maxLinesPerPage'] as int?) ?? defaultMaxLinesPerPage;
+      final restoredLyricLayout = switch (data['lyricLayout']) {
+        'singlePage' ||
+        'singleColumn' ||
+        'twoColumns' => LyricLayout.singlePage,
+        _ => LyricLayout.paginated,
+      };
+      final restoredColumns = switch (data['lyricColumns']) {
+        int count when count > 0 => count,
+        _ => data['lyricLayout'] == 'singleColumn' ? 1 : 2,
+      };
       final restoredBackground = Color(data['background'] as int);
       final restoredAccent = Color(data['accent'] as int);
       final restoredOverlay = (data['overlay'] as num).toDouble();
@@ -542,6 +559,8 @@ class PosterController extends ChangeNotifier {
         pageMargins: restoredMargins,
         elementOffsets: restoredPositions,
         maxLinesPerPage: restoredMaxLines.clamp(8, 40),
+        lyricLayout: restoredLyricLayout,
+        lyricColumns: restoredColumns,
         background: restoredBackground,
         accent: restoredAccent,
         overlay: restoredOverlay,
@@ -571,6 +590,8 @@ class PosterController extends ChangeNotifier {
       translationFontFamily = restoredTranslationFont;
       translationError = null;
       maxLinesPerPage = restoredMaxLines.clamp(8, 40);
+      lyricLayout = restoredLyricLayout;
+      lyricColumns = restoredColumns;
       topWatermark = restoredTopWatermark;
       bottomWatermark = restoredBottomWatermark;
       showTopWatermark = data['showTopWatermark'] as bool? ?? true;
@@ -768,7 +789,7 @@ class PosterController extends ChangeNotifier {
       final isSelected = identical(selected, track);
       if (isSelected) {
         try {
-          lyricPage = lyricPage.clamp(0, lyricPageCount - 1);
+          lyricPage = lyricPage.clamp(0, document!.pages.length - 1);
         } on StateError {
           track.lyrics = previousLyrics;
           track.translation = previousTranslation;
@@ -893,13 +914,33 @@ class PosterController extends ChangeNotifier {
     return true;
   }
 
+  bool setLyricLayout(LyricLayout value, {int? columns}) {
+    final count = columns ?? lyricColumns;
+    if (count < 1) return false;
+    if (value == lyricLayout && count == lyricColumns) return true;
+    final previous = lyricLayout;
+    final previousColumns = lyricColumns;
+    lyricLayout = value;
+    lyricColumns = count;
+    try {
+      document;
+    } on StateError {
+      lyricLayout = previous;
+      lyricColumns = previousColumns;
+      return false;
+    }
+    lyricPage = 0;
+    _designChanged();
+    return true;
+  }
+
   bool setPageMargins(EdgeInsets? value) {
     if (value == _pageMargins) return true;
     if (selected == null && value != null) return false;
     final previous = _pageMargins;
     _pageMargins = value;
     try {
-      lyricPage = lyricPage.clamp(0, lyricPageCount - 1);
+      lyricPage = lyricPage.clamp(0, (document?.pages.length ?? 1) - 1);
     } on StateError {
       _pageMargins = previous;
       return false;
@@ -979,7 +1020,7 @@ class PosterController extends ChangeNotifier {
     }
     if (element == PosterElement.lyrics) {
       try {
-        lyricPage = lyricPage.clamp(0, lyricPageCount - 1);
+        lyricPage = lyricPage.clamp(0, document!.pages.length - 1);
       } on StateError {
         if (previous == null) {
           _elementOffsets.remove(element);
@@ -2239,7 +2280,11 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
           key: const ValueKey('show-translation'),
           contentPadding: EdgeInsets.zero,
           title: const Text('同时显示与导出译文'),
-          subtitle: const Text('译文排列在对应原文下方，自动分页'),
+          subtitle: Text(
+            controller.lyricLayout == LyricLayout.paginated
+                ? '译文排列在对应原文下方，自动分页'
+                : '译文跟随对应原文，一起等比缩放到一页',
+          ),
           value: controller.showTranslation,
           onChanged: (value) {
             if (!controller.setShowTranslation(value)) {
@@ -2521,6 +2566,40 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
         ],
       ),
       const SizedBox(height: 16),
+      const Text('歌词排版'),
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          for (final mode in LyricLayout.values)
+            ChoiceChip(
+              key: ValueKey('lyric-layout-${mode.name}'),
+              label: Text(mode.label),
+              selected: controller.lyricLayout == mode,
+              onSelected: (_) {
+                if (!controller.setLyricLayout(mode)) {
+                  toast(context, '当前空间放不下歌词，请减小字号、页边距或更换纸张。');
+                }
+              },
+            ),
+        ],
+      ),
+      if (controller.lyricLayout != LyricLayout.paginated) ...[
+        const SizedBox(height: 14),
+        ColumnCountField(
+          value: controller.lyricColumns,
+          onChanged: (count) =>
+              controller.setLyricLayout(LyricLayout.singlePage, columns: count),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          '从左到右分栏，空间不足时自动缩小字号。',
+          style: TextStyle(fontSize: 12, color: Colors.white70),
+        ),
+        if (controller.document case final doc?) buildPrintedSizes(doc),
+      ],
+      const SizedBox(height: 16),
       const Text('纸张尺寸'),
       const SizedBox(height: 8),
       Wrap(
@@ -2559,45 +2638,49 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
         max: 96,
         onChanged: controller.setLyricSize,
       ),
-      Row(
-        children: [
-          const SizedBox(
-            width: 75,
-            child: Text(
-              '每页歌词',
-              style: TextStyle(color: Colors.white60, fontSize: 12),
+      if (controller.lyricLayout == LyricLayout.paginated) ...[
+        Row(
+          children: [
+            const SizedBox(
+              width: 75,
+              child: Text(
+                '每页歌词',
+                style: TextStyle(color: Colors.white60, fontSize: 12),
+              ),
             ),
-          ),
-          Expanded(
-            child: Slider(
-              key: const ValueKey('max-lines-per-page'),
-              min: 8,
-              max: 40,
-              divisions: 32,
-              value: controller.maxLinesPerPage.toDouble(),
-              label: '${controller.maxLinesPerPage} 行',
-              onChanged: (value) =>
-                  controller.setMaxLinesPerPage(value.round(), persist: false),
-              onChangeEnd: (_) => controller.saveMaxLinesPerPagePreference(),
+            Expanded(
+              child: Slider(
+                key: const ValueKey('max-lines-per-page'),
+                min: 8,
+                max: 40,
+                divisions: 32,
+                value: controller.maxLinesPerPage.toDouble(),
+                label: '${controller.maxLinesPerPage} 行',
+                onChanged: (value) => controller.setMaxLinesPerPage(
+                  value.round(),
+                  persist: false,
+                ),
+                onChangeEnd: (_) => controller.saveMaxLinesPerPagePreference(),
+              ),
             ),
-          ),
-          SizedBox(
-            width: 42,
-            child: Text(
-              '${controller.maxLinesPerPage} 行',
-              textAlign: TextAlign.end,
-              style: const TextStyle(fontSize: 12, color: Colors.white60),
+            SizedBox(
+              width: 42,
+              child: Text(
+                '${controller.maxLinesPerPage} 行',
+                textAlign: TextAlign.end,
+                style: const TextStyle(fontSize: 12, color: Colors.white60),
+              ),
             ),
-          ),
-        ],
-      ),
-      const Padding(
-        padding: EdgeInsets.only(left: 75),
-        child: Text(
-          '行数为上限；纸张大小和字号仍会影响实际分页。',
-          style: TextStyle(color: Colors.white54, fontSize: 11),
+          ],
         ),
-      ),
+        const Padding(
+          padding: EdgeInsets.only(left: 75),
+          child: Text(
+            '行数为上限；纸张大小和字号仍会影响实际分页。',
+            style: TextStyle(color: Colors.white54, fontSize: 11),
+          ),
+        ),
+      ],
       SwitchListTile(
         contentPadding: EdgeInsets.zero,
         title: const Text('显示页码'),
@@ -2606,6 +2689,31 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
       ),
     ],
   );
+
+  Widget buildPrintedSizes(PosterDocument doc) {
+    final small =
+        doc.printedLyricSize < 8 ||
+        doc.hasTranslation && doc.printedTranslationSize < 8;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        [
+          if (doc.effectiveColumns < doc.lyricColumns)
+            '仅有 ${doc.effectiveColumns} 行非空歌词，已省略空栏。',
+          '${doc.effectiveColumns} 栏 · 实际打印字号  歌词 ${formatPoints(doc.printedLyricSize)} pt'
+              '${doc.hasTranslation ? ' · 译文 ${formatPoints(doc.printedTranslationSize)} pt' : ''}',
+          if (small) '字号较小，建议换用更大的纸张或自动分页。',
+        ].join('\n'),
+        key: const ValueKey('printed-lyric-sizes'),
+        style: TextStyle(
+          fontSize: 12,
+          color: small
+              ? Colors.amber.shade200
+              : Theme.of(context).colorScheme.primary,
+        ),
+      ),
+    );
+  }
 
   Widget buildPageMarginTools() {
     const pointsPerMillimeter = 72 / 25.4;
@@ -3046,10 +3154,14 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
               style: TextStyle(fontSize: 24, fontWeight: FontWeight.w400),
             ),
             const SizedBox(height: 8),
-            const Text(
-              '标题仅在第一页显示。PDF 导出全部分页，PNG 导出当前页，均为 300 DPI。',
-              style: TextStyle(color: Colors.white60),
+            Text(
+              controller.lyricLayout == LyricLayout.paginated
+                  ? '标题仅在第一页显示。PDF 导出全部分页，PNG 导出当前页，均为 300 DPI。'
+                  : '单页多栏，PNG 和 PDF 均导出整首歌词，分辨率为 300 DPI。',
+              style: const TextStyle(color: Colors.white60),
             ),
+            if (controller.lyricLayout != LyricLayout.paginated)
+              if (controller.document case final doc?) buildPrintedSizes(doc),
             const SizedBox(height: 22),
             if (controller.selected != null) ...[
               SwitchListTile(
@@ -3059,7 +3171,9 @@ class _PosterWorkspaceState extends State<PosterWorkspace> {
                 subtitle: Text(
                   controller.selected!.translation.trim().isEmpty
                       ? '暂无译文，可在设计页的“文字与字体”中获取或填写。'
-                      : '使用设计页中设置的译文字体和字号。',
+                      : controller.lyricLayout == LyricLayout.paginated
+                      ? '使用设计页中设置的译文字体和字号。'
+                      : '译文随原文等比缩放，保持在同一页。',
                 ),
                 value: controller.showTranslation,
                 onChanged: (value) {

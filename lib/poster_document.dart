@@ -6,6 +6,14 @@ import 'package:flutter/material.dart';
 import 'netease_client.dart';
 import 'font_library.dart';
 
+enum LyricLayout {
+  paginated('自动分页'),
+  singlePage('单页多栏');
+
+  const LyricLayout(this.label);
+  final String label;
+}
+
 /// Layout is measured in PDF points, independent of the preview's screen size.
 class PosterDocument {
   PosterDocument({
@@ -30,6 +38,8 @@ class PosterDocument {
     this.translationFontFamily = defaultFontFamily,
     this.translationSize = 14,
     this.maxLinesPerPage = 24,
+    this.lyricLayout = LyricLayout.paginated,
+    this.lyricColumns = 2,
     this.topWatermark,
     this.bottomWatermark = '词笺 · LYRIC POSTER',
     this.showTopWatermark = true,
@@ -73,10 +83,12 @@ class PosterDocument {
         showTranslation &&
         lyrics.isNotEmpty &&
         track.translation.trim().isNotEmpty;
-    final minWidth = math.max(
-      36.0,
-      hasTranslation ? math.max(lyricSize, translationSize) : lyricSize,
-    );
+    final minWidth = isSinglePage
+        ? 36.0
+        : math.max(
+            36.0,
+            hasTranslation ? math.max(lyricSize, translationSize) : lyricSize,
+          );
     if ((_hasCustomPageMargins || _manualLyrics) && lyricWidth < minWidth) {
       throw StateError('左右页边距过大，当前页面放不下歌词。');
     }
@@ -133,10 +145,14 @@ class PosterDocument {
     lyricTop = artistTop + artistHeight + 28;
     _footerBottom = math.max(0, 36 + margins.bottom - defaults.bottom);
     lyricHeight = lyricHeightForPage(0);
-    if (lyricHeight < lyricSize * 1.55 ||
-        lyricHeightForPage(1) < lyricSize * 1.55) {
+    if (isSinglePage
+        ? lyricHeight < 4 * 1.55
+        : lyricHeight < lyricSize * 1.55 ||
+              lyricHeightForPage(1) < lyricSize * 1.55) {
       throw StateError('标题和歌手信息过长，请缩短标题或减小标题字号。');
     }
+    final content = lyrics.isEmpty ? '把喜欢的句子\n留在这一页' : lyrics;
+    var translatedLines = const <String>[];
     if (hasTranslation) {
       // The stored translation is aligned before trimming the original. Skip
       // precisely the same leading empty lines to keep every pair together.
@@ -145,20 +161,32 @@ class PosterDocument {
         source.length - source.trimLeft().length,
       );
       final leadingLines = '\n'.allMatches(removedPrefix).length;
-      final translatedLines = track.translation
+      translatedLines = track.translation
           .replaceAll('\r\n', '\n')
           .replaceAll('\r', '\n')
           .split('\n')
           .skip(leadingLines)
           .toList();
-      _bilingualPages = _paginateBilingual(translatedLines);
+    }
+    if (isSinglePage) {
+      if (lyricColumns < 1) throw StateError('栏数必须为正整数。');
+      pages = List.unmodifiable([content]);
+      final lines = _lyricLines(content, translatedLines);
+      if (hasTranslation) {
+        _bilingualPages = [lines.expand((line) => line).toList()];
+      }
+      _singlePage = _fitSinglePage(lines);
+    } else if (hasTranslation) {
+      _bilingualPages = _paginateBilingual(
+        _lyricLines(content, translatedLines),
+      );
       pages = List.unmodifiable([
         for (final runs in _bilingualPages!)
           runs.where((run) => run.original).map((run) => run.text).join(),
       ]);
     } else {
       pages = paginate(
-        lyrics.isEmpty ? '把喜欢的句子\n留在这一页' : lyrics,
+        content,
         style: lyricStyle,
         width: lyricWidth,
         firstPageHeight: lyricHeight,
@@ -192,6 +220,14 @@ class PosterDocument {
   final String translationFontFamily;
   final double translationSize;
   final int maxLinesPerPage;
+  final LyricLayout lyricLayout;
+  final int lyricColumns;
+  int get effectiveColumns => _singlePage?.columns.length ?? 1;
+  bool get isSinglePage => lyricLayout != LyricLayout.paginated;
+  _SinglePage? _singlePage;
+  double get lyricScale => _singlePage?.scale ?? 1;
+  double get printedLyricSize => lyricStyle.fontSize! * lyricScale;
+  double get printedTranslationSize => translationSize * lyricScale;
 
   /// Null retains the album-based default; an empty string hides the text.
   final String? topWatermark;
@@ -241,9 +277,11 @@ class PosterDocument {
       ? _spanForRuns(_bilingualPages![page])
       : TextSpan(text: pages[page].trimRight(), style: lyricStyle);
 
-  double textHeightForPage(int page) => hasTranslation
-      ? _measureRuns(_bilingualPages![page])
-      : measure(pages[page].trimRight(), lyricStyle, lyricWidth);
+  double textHeightForPage(int page) =>
+      _singlePage?.size.height ??
+      (hasTranslation
+          ? _measureRuns(_bilingualPages![page])
+          : measure(pages[page].trimRight(), lyricStyle, lyricWidth));
 
   TextSpan _spanForRuns(List<_LyricRun> runs) {
     var end = runs.length;
@@ -279,7 +317,131 @@ class PosterDocument {
     return height;
   }
 
-  List<List<_LyricRun>> _paginateBilingual(List<String> translatedLines) {
+  // A source line and its translation form one indivisible column entry.
+  List<List<_LyricRun>> _lyricLines(String content, List<String> translations) {
+    final lines = content.split('\n');
+    return List.generate(lines.length, (index) {
+      final translated = index < translations.length ? translations[index] : '';
+      return [
+        _LyricRun(lines[index], original: true),
+        if (translated.trim().isNotEmpty) ...[
+          const _LyricRun('\n'),
+          _LyricRun(translated, translated: true),
+        ],
+        if (index < lines.length - 1) const _LyricRun('\n', original: true),
+      ];
+    });
+  }
+
+  _SinglePage _fitSinglePage(List<List<_LyricRun>> lines) {
+    // Split only before a non-empty group. Blank lines inside a column stay
+    // visible, but a stanza break at the column boundary needs no extra gap.
+    final entries = <int>[
+      for (var i = 0; i < lines.length; i++)
+        if (lines[i].any((run) => run.text.trim().isNotEmpty)) i,
+    ];
+    final count = math.min(lyricColumns, entries.length);
+    final gap = math.min(18.0, lyricWidth * .1 / count);
+    final columnWidth = (lyricWidth - gap * (count - 1)) / count;
+    final full = pageTextSpan(0);
+
+    // Lay out at the requested sizes in a proportionally wider box. Scaling
+    // the result keeps both fonts in proportion even at very small sizes.
+    _SinglePage? attempt(double scale) {
+      final width = columnWidth / scale;
+      final painter = TextPainter(
+        text: full,
+        textDirection: TextDirection.ltr,
+        textAlign: textAlign,
+        textScaler: TextScaler.noScaling,
+        textHeightBehavior: _textHeightBehavior,
+      )..layout(maxWidth: width);
+      try {
+        // Once no lines wrap, widening the column cannot save more lines.
+        // Solve the scale directly instead of remeasuring the same layout.
+        final wraps = painter.maxIntrinsicWidth > width;
+        final metrics = painter.computeLineMetrics();
+        if (wraps && metrics.any((line) => line.width > width + .01)) {
+          return null;
+        }
+        double fit(double height) =>
+            math.min(scale, (lyricHeight - 1) / height);
+        if (count == 1) {
+          final fitted = fit(painter.height);
+          if (wraps && fitted < scale) return null;
+          return _SinglePage([full], fitted, painter.size * fitted, width, gap);
+        }
+        // Accumulate actual wrapped heights, counting a translation and its
+        // original as one unit even when they use different fonts.
+        final heights = <double>[0];
+        var metric = 0;
+        for (final line in lines) {
+          var bottom = heights.last;
+          var paragraphs = line.any((run) => run.translated) ? 2 : 1;
+          while (metric < metrics.length && paragraphs > 0) {
+            final row = metrics[metric++];
+            bottom += row.height;
+            if (row.hardBreak) paragraphs--;
+          }
+          heights.add(bottom);
+        }
+        final columns = <TextSpan>[];
+        var tallest = 0.0;
+        var start = 0;
+        for (var remaining = count; remaining > 0; remaining--) {
+          final top = heights[entries[start]];
+          final target = top + (heights.last - top) / remaining;
+          final limit = entries.length - remaining + 1;
+          var end = remaining == 1 ? limit : start + 1;
+          while (end < limit) {
+            final here = heights[entries[end - 1] + 1];
+            final next = heights[entries[end] + 1];
+            if (next - target > target - here) break;
+            end++;
+          }
+          final span = _spanForRuns([
+            for (var i = entries[start]; i <= entries[end - 1]; i++)
+              ...lines[i],
+          ]);
+          // Each column starts its own paragraph with first-line spacing reset.
+          tallest = math.max(tallest, _paragraphSize(span, width).height);
+          columns.add(span);
+          start = end;
+        }
+        final fitted = fit(tallest);
+        if (wraps && fitted < scale) return null;
+        return _SinglePage(
+          columns,
+          fitted,
+          Size(lyricWidth, tallest * fitted),
+          columnWidth / fitted,
+          gap,
+        );
+      } finally {
+        painter.dispose();
+      }
+    }
+
+    final original = attempt(1);
+    if (original != null) return original;
+    var low = 0.0, high = 1.0;
+    _SinglePage? best;
+    for (var i = 0; i < 14; i++) {
+      final scale = (low + high) / 2;
+      final candidate = attempt(scale);
+      if (candidate == null) {
+        high = scale;
+      } else {
+        if (candidate.scale < scale) return candidate;
+        low = scale;
+        best = candidate;
+      }
+    }
+    if (best == null) throw StateError('歌词过长，请增大纸张或减小页边距。');
+    return best;
+  }
+
+  List<List<_LyricRun>> _paginateBilingual(List<List<_LyricRun>> lines) {
     final result = <List<_LyricRun>>[];
     var current = <_LyricRun>[];
     var lineCount = 0;
@@ -291,21 +453,7 @@ class PosterDocument {
       lineCount = 0;
     }
 
-    final lines = lyrics.split('\n');
-    for (var index = 0; index < lines.length; index++) {
-      final original = lines[index];
-      final translated = index < translatedLines.length
-          ? translatedLines[index]
-          : '';
-      final newline = index < lines.length - 1 ? '\n' : '';
-      var remaining = <_LyricRun>[
-        _LyricRun(original, original: true),
-        if (translated.trim().isNotEmpty) ...[
-          const _LyricRun('\n'),
-          _LyricRun(translated, translated: true),
-        ],
-        if (newline.isNotEmpty) _LyricRun(newline, original: true),
-      ];
+    for (var remaining in lines) {
       if (current.isNotEmpty &&
           (lineCount >= maxLinesPerPage || !fits([...current, ...remaining]))) {
         finishPage();
@@ -486,7 +634,8 @@ class PosterDocument {
           : baseline + offset;
     }
     if (element == PosterElement.lyrics) {
-      final box = _paragraphSize(pageTextSpan(page), lyricWidth);
+      final box =
+          _singlePage?.size ?? _paragraphSize(pageTextSpan(page), lyricWidth);
       final x = textAlign == TextAlign.center
           ? (lyricWidth - box.width) / 2
           : 0.0;
@@ -756,7 +905,9 @@ class PosterPage extends StatelessWidget {
               _element(
                 PosterElement.lyrics,
                 maxWidth: doc.lyricWidth,
-                child: doc.hasTranslation
+                child: doc._singlePage != null
+                    ? _singlePageLyrics(doc._singlePage!)
+                    : doc.hasTranslation
                     ? Text.rich(
                         doc.pageTextSpan(page),
                         key: const ValueKey('poster-lyrics'),
@@ -808,6 +959,38 @@ class PosterPage extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _singlePageLyrics(_SinglePage layout) {
+    Widget column(int index) => Text.rich(
+      layout.columns[index],
+      key: ValueKey('poster-lyric-column-$index'),
+      textAlign: document.textAlign,
+      style: document.lyricStyle,
+      textScaler: TextScaler.noScaling,
+    );
+    return SizedBox.fromSize(
+      key: const ValueKey('poster-lyrics'),
+      size: layout.size,
+      child: FittedBox(
+        alignment: Alignment.topLeft,
+        child: layout.columns.length == 1
+            ? ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: layout.columnWidth),
+                child: column(0),
+              )
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (var i = 0; i < layout.columns.length; i++) ...[
+                    if (i > 0) SizedBox(width: layout.gap / layout.scale),
+                    SizedBox(width: layout.columnWidth, child: column(i)),
+                  ],
+                ],
+              ),
       ),
     );
   }
@@ -885,6 +1068,20 @@ class PosterPage extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _SinglePage {
+  const _SinglePage(
+    this.columns,
+    this.scale,
+    this.size,
+    this.columnWidth,
+    this.gap,
+  );
+
+  final List<TextSpan> columns;
+  final double scale, columnWidth, gap;
+  final Size size;
 }
 
 class _LyricRun {

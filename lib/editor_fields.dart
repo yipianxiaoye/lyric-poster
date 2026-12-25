@@ -108,6 +108,73 @@ class _PrintValueFieldState extends State<PrintValueField> {
   }
 }
 
+class ColumnCountField extends StatefulWidget {
+  const ColumnCountField({
+    required this.value,
+    required this.onChanged,
+    super.key,
+  });
+
+  final int value;
+  final bool Function(int) onChanged;
+
+  @override
+  State<ColumnCountField> createState() => _ColumnCountFieldState();
+}
+
+class _ColumnCountFieldState extends State<ColumnCountField> {
+  late final input = TextEditingController(text: widget.value.toString());
+  String? error;
+
+  @override
+  void didUpdateWidget(ColumnCountField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value &&
+        input.text != widget.value.toString()) {
+      input.text = widget.value.toString();
+      error = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  void change(int? count) {
+    final message = count == null || count < 1
+        ? '请输入正整数'
+        : widget.onChanged(count)
+        ? null
+        : '当前画布放不下，请减少栏数';
+    if (message != error) setState(() => error = message);
+  }
+
+  @override
+  Widget build(BuildContext context) => TextField(
+    key: const ValueKey('lyric-column-count'),
+    controller: input,
+    keyboardType: TextInputType.number,
+    textAlign: TextAlign.center,
+    onChanged: (text) => change(int.tryParse(text, radix: 10)),
+    decoration: InputDecoration(
+      labelText: '栏数',
+      errorText: error,
+      prefixIcon: IconButton(
+        tooltip: '减少一栏',
+        onPressed: widget.value > 1 ? () => change(widget.value - 1) : null,
+        icon: const Icon(Icons.remove),
+      ),
+      suffixIcon: IconButton(
+        tooltip: '增加一栏',
+        onPressed: () => change(widget.value + 1),
+        icon: const Icon(Icons.add),
+      ),
+    ),
+  );
+}
+
 class LiveTextField extends StatefulWidget {
   const LiveTextField({
     required this.label,
